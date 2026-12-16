@@ -6,11 +6,16 @@ import (
 	"testing"
 )
 
+// apply translates evs, leaving out run status updates.
 func apply(tr *translator, evs ...aguiEvent) []update {
 	var out []update
 	for _, ev := range evs {
-		u, _ := tr.apply(ev)
-		out = append(out, u...)
+		us, _ := tr.apply(ev)
+		for _, u := range us {
+			if u["sessionUpdate"] != "scooter_run_status" {
+				out = append(out, u)
+			}
+		}
 	}
 	return out
 }
@@ -78,5 +83,27 @@ func TestReplayTurnsCapsTheReplay(t *testing.T) {
 	waitFor(t, func() bool { return tc.text("agent_message_chunk") == "a2 a3 " })
 	if got := tc.text("user_message_chunk"); got != "q2 q3 " {
 		t.Errorf("user replay = %q", got)
+	}
+}
+
+func TestMCPToolNamesDropTheServer(t *testing.T) {
+	tr := newTranslator()
+	got := apply(tr,
+		aguiEvent{Type: "TOOL_CALL_START", ToolCallID: "t1", ToolCallName: "mcp__sandbox__bash"},
+		aguiEvent{Type: "TOOL_CALL_ARGS", ToolCallID: "t1", Delta: `{"command":"ls"}`},
+		aguiEvent{Type: "TOOL_CALL_END", ToolCallID: "t1"},
+	)
+	if got[0]["title"] != "bash" || got[0]["kind"] != "execute" || got[1]["title"] != "bash: ls" {
+		t.Errorf("updates = %v", got)
+	}
+	// "catalog" holds "cat"; only the tool's own name may pick the kind.
+	got = apply(tr, aguiEvent{Type: "TOOL_CALL_START", ToolCallID: "t2", ToolCallName: "mcp__catalog__list_tables"})
+	if got[0]["title"] != "list_tables" || got[0]["kind"] != "other" {
+		t.Errorf("tool_call = %v", got[0])
+	}
+	for _, name := range []string{"mcp__", "mcp__solo", "mcp__x__", "Bash"} {
+		if s := shortToolName(name); s != name {
+			t.Errorf("shortToolName(%q) = %q", name, s)
+		}
 	}
 }

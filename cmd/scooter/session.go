@@ -21,11 +21,25 @@ type turnResult struct {
 	err        error
 }
 
+// retryGrace is how long a turn outlives a retryable RUN_ERROR waiting
+// for Scooter's RUN_RETRYING, which follows at once when it retries.
+var retryGrace = 3 * time.Second
+
 // turn is a prompt in flight, ended by the run it starts.
 type turn struct {
 	started   bool
 	cancelled bool
 	done      chan turnResult
+	// stalled ends the turn with a retryable error unless Scooter retries.
+	stalled *time.Timer
+}
+
+// unstall stops waiting on a retry; holds mu.
+func (t *turn) unstall() {
+	if t.stalled != nil {
+		t.stalled.Stop()
+		t.stalled = nil
+	}
 }
 
 // session forwards one Scooter conversation as an ACP session.
@@ -34,24 +48,26 @@ type session struct {
 	c   *client
 	out *rpc
 
-	mu          sync.Mutex
-	tr          *translator
-	held        string // checksum through the last applied event
-	applied     int    // events applied, an index into /history
-	synced      bool   // a live frame has chained onto held since (re)connecting
-	queueEmpty  bool
-	turn        *turn
-	pending     map[string]interrupt // unanswered permission requests, by tool call
-	asked       map[string]bool      // permission requests already sent to the client
-	askIDs      map[string]int64     // the client request still open for each, by interrupt
-	prefix      string               // prepended to the first prompt
-	model       string               // the picked model, sent with each prompt
-	convModel   string               // the model the conversation was created with
-	live        bool                 // attached: runs from elsewhere arrive as session/push
-	running     bool                 // an agent run is in flight, whoever started it
-	pushing     bool                 // a session/push is open for a run from elsewhere
-	pushDone    func(context.Context, any) error
-	replayTurns int // replay only the last n user turns; 0 replays all
+	mu         sync.Mutex
+	tr         *translator
+	held       string // checksum through the last applied event
+	applied    int    // events applied, an index into /history
+	synced     bool   // a live frame has chained onto held since (re)connecting
+	queueEmpty bool
+	turn       *turn
+	pending    map[string]interrupt // unanswered permission requests, by tool call
+	asked      map[string]bool      // permission requests already sent to the client
+	askIDs     map[string]int64     // the client request still open for each, by interrupt
+	prefix     string               // prepended to the first prompt
+	model      string               // the picked model, sent with each prompt
+	convModel  string               // the conversation's saved model
+	// shownOptions is the picker last sent to the client.
+	shownOptions []byte
+	live         bool // attached: runs from elsewhere arrive as session/push
+	running      bool // an agent run is in flight, whoever started it
+	pushing      bool // a session/push is open for a run from elsewhere
+	pushDone     func(context.Context, any) error
+	replayTurns  int // replay only the last n user turns; 0 replays all
 
 	approveURL string      // the web UI page that answers requests
 	noAnswer   bool        // the server refuses permission answers from us
@@ -174,12 +190,17 @@ func (s *session) applyLocked(ctx context.Context, raw json.RawMessage, send, re
 		}
 		if s.turn != nil {
 			s.turn.started = true
+			s.turn.unstall()
+		}
+	case sigRetrying:
+		if s.turn != nil {
+			s.turn.unstall()
 		}
 	case sigRunEnded:
 		s.runEndedLocked(ext)
 		if t := s.turn; t != nil && t.started && s.queueEmpty {
 			reason := "end_turn"
-			if t.cancelled || ev.Cancelled {
+			if t.cancelled || ev.Cancelled || ev.Interrupted {
 				reason = "cancelled"
 			}
 			s.finishLocked(turnResult{stopReason: reason})
@@ -187,12 +208,25 @@ func (s *session) applyLocked(ctx context.Context, raw json.RawMessage, send, re
 	case sigRunError:
 		s.runEndedLocked(ext)
 		if t := s.turn; t != nil && t.started && s.queueEmpty {
-			s.finishLocked(turnResult{err: errors.New(ev.Message)})
+			err := errors.New(ev.Message)
+			if _, ok := retryableCodes[ev.Code]; !ok {
+				s.finishLocked(turnResult{err: err})
+				break
+			}
+			t.unstall()
+			t.stalled = time.AfterFunc(retryGrace, func() {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				if s.turn == t && t.stalled != nil {
+					s.finishLocked(turnResult{err: err})
+				}
+			})
 		}
 	}
 }
 
 func (s *session) finishLocked(r turnResult) {
+	s.turn.unstall()
 	s.turn.done <- r
 	s.turn = nil
 	s.tr.echoUser = true
@@ -605,8 +639,8 @@ func (s *session) cancel(ctx context.Context) {
 	s.mu.Lock()
 	if t := s.turn; t != nil {
 		t.cancelled = true
-		// No run started, so no run end will close it.
-		if !t.started {
+		// No run in flight, so no run end will close it.
+		if !t.started || t.stalled != nil {
 			s.finishLocked(turnResult{stopReason: "cancelled"})
 		}
 	}
